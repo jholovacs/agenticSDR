@@ -20,6 +20,14 @@ public static class ChannelActivity
     };
 
     /// <summary>
+    /// Camp squelch gates speaker and analog filters on phone and CW only.
+    /// Digital modes (FT8, packet, DMR, …) stay open so decode is not interrupted.
+    /// </summary>
+    public static bool SquelchApplies(RadioMode mode) =>
+        mode is RadioMode.Nbfm or RadioMode.Wbfm or RadioMode.Am
+            or RadioMode.Usb or RadioMode.Lsb or RadioMode.Cw or RadioMode.Raw;
+
+    /// <summary>
     /// How many times stronger the station must be than nearby empty channels.
     /// Squelch 0 is wide open (always hear). 50 matches the old default. 100 is tight.
     /// </summary>
@@ -59,8 +67,10 @@ public static class ChannelActivity
             : 10 * Math.Log10(Math.Max(signal, 1e-30) / other);
         snrDb = Math.Clamp(snrDb, -40, 60);
 
+        // Same rule the Camp graph draws: open only when SNR clears the squelch mark.
         double ratio = RatioForSquelch(squelch);
-        bool heard = ratio <= 0 || (signal > 1e-12 && signal > other * ratio);
+        double thresholdDb = ratio <= 0 ? -40 : 10 * Math.Log10(ratio);
+        bool heard = ratio <= 0 || snrDb >= thresholdDb;
         return (heard, snrDb);
     }
 
@@ -108,20 +118,42 @@ public static class ChannelActivity
     }
 }
 
-/// <summary>Keeps a station "active" for a short time after its energy dips, so a pause between words does not mute the audio.</summary>
+/// <summary>
+/// Squelch hysteresis: needs a few above-threshold blocks to open (rejects noise spikes),
+/// then stays open briefly after the channel dips so a pause between words does not chop audio.
+/// </summary>
 public sealed class ActivityHold
 {
     private int _left;
+    private int _streak;
+    private readonly double _hangSeconds;
+    private readonly int _openAfterBlocks;
+
+    /// <param name="hangSeconds">How long to stay open after the channel goes quiet.</param>
+    /// <param name="openAfterBlocks">Consecutive above-threshold observations required to open.</param>
+    public ActivityHold(double hangSeconds = 0.5, int openAfterBlocks = 3)
+    {
+        _hangSeconds = hangSeconds > 0 ? hangSeconds : 0.5;
+        _openAfterBlocks = Math.Max(1, openAfterBlocks);
+    }
 
     public bool Active { get; private set; }
 
     public void Observe(bool present, int samples, int sampleRate)
     {
-        int hang = Math.Max(1, sampleRate / 2);
+        int hang = Math.Max(1, (int)(sampleRate * _hangSeconds));
         if (present)
-            _left = hang;
+        {
+            _streak++;
+            if (Active || _streak >= _openAfterBlocks)
+                _left = hang;
+        }
         else
+        {
+            _streak = 0;
             _left = Math.Max(0, _left - Math.Max(0, samples));
+        }
+
         Active = _left > 0;
     }
 }

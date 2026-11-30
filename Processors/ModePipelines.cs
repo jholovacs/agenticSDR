@@ -9,7 +9,7 @@ public static class ModePipelines
     {
         RadioMode.Cw => ["morse"],
         RadioMode.Usb or RadioMode.Lsb => ["morse", "speech"],
-        RadioMode.Nbfm or RadioMode.Am => ["speech"],
+        RadioMode.Nbfm or RadioMode.Am => ["morse", "speech"],
         RadioMode.Wbfm => ["rds", "speech"],
         RadioMode.Ft8 => ["ft8"],
         RadioMode.Js8 => ["js8"],

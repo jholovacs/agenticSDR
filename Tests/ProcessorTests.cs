@@ -10,6 +10,7 @@ public class ProcessorTests
     public void ModePipelines_usb_includes_morse_then_speech()
     {
         Assert.Equal(["morse", "speech"], ModePipelines.DefaultIds(RadioMode.Usb));
+        Assert.Equal(["morse", "speech"], ModePipelines.DefaultIds(RadioMode.Nbfm));
         Assert.Equal(["morse"], ModePipelines.DefaultIds(RadioMode.Cw));
         Assert.Equal(["ft8"], ModePipelines.DefaultIds(RadioMode.Ft8));
         Assert.Equal(["packet", "aprs-explain"], ModePipelines.DefaultIds(RadioMode.Packet));
@@ -67,7 +68,7 @@ public class ProcessorTests
         Assert.Contains(catalog.List(), p => p.Id == "speech");
         using SignalChain? chain = catalog.TryCreateDefault(RadioMode.Nbfm);
         Assert.NotNull(chain);
-        Assert.Equal("speech", chain!.Stages[0].Id);
+        Assert.Equal(["morse", "speech"], chain!.Stages.Select(s => s.Id).ToArray());
     }
 
     private sealed class SlowProcessor(TimeSpan delay) : ISignalProcessor

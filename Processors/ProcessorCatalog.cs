@@ -30,7 +30,8 @@ public sealed class ProcessorCatalog(ISpeechTranscriber? speech = null)
         {
             MorseProcessor.ProcessorId => new MorseProcessor(new MorseProperties
             {
-                Audible = mode is RadioMode.Usb or RadioMode.Lsb
+                // CW mode is a BFO tone; phone modes (incl. FM CW IDs) need the audible tone path.
+                Audible = mode is not RadioMode.Cw
             }),
             SpeechProcessor.ProcessorId => CreateSpeech(mode),
             "ft8" => new Ft8Processor(),

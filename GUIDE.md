@@ -20,7 +20,7 @@ Unfamiliar words are defined under **Words** below. On the page, hover a control
 
 **Explore** is the interactive desk: scan a band, click a hit, hear it right away, record audio, download a transcript. The schedule panel is still editable, but it does not take the radio.
 
-**Camp** is the quiet watcher. The radio sits on a schedule entry (or a frequency you camp on explicitly). Live audio stays off until the channel looks active. A **squelch** slider and **SNR** meter show how picky that gate is. When activity opens the gate, you hear the channel and decoded text still fills the pane. While camping you can:
+**Camp** is the quiet watcher. The radio sits on a schedule entry (or a frequency you camp on explicitly). Live audio stays off until the channel looks active. A **squelch** slider and scrolling **channel history** graph (SNR over time) show how picky that gate is. Squelch applies to **phone and CW** (speaker plus Morse/speech). **Digital** modes (FT8, JS8, Olivia, packet, DMR, and the rest) stay open so decode is not interrupted. While camping you can:
 
 - **Camp** / **Stop camping** / **Clear** an explicit frequency
 - Choose whether an explicit camp **stays** or **yields** when a timed schedule entry is due
@@ -185,7 +185,7 @@ Start at the type named in parentheses if you want to see the implementation. Ea
 
 **Spectrum.** A plot of “how much energy at each frequency.” The scan looks for peaks in that plot.
 
-**SNR.** Signal-to-noise ratio, in decibels. How far the peak stands above the surrounding noise. A larger number is a cleaner signal. The table shows this in the SNR column. In Camp mode the live SNR meter feeds the squelch gate.
+**SNR.** Signal-to-noise ratio, in decibels. How far the peak stands above the surrounding noise. A larger number is a cleaner signal. The table shows this in the SNR column. In Camp mode the channel-history graph plots live SNR over time and feeds the squelch gate.
 
 **Bandwidth (kHz).** How wide the peak is. A Morse signal is a sliver. An FM broadcast station is a wide hump. The width is the main clue to the mode.
 

@@ -33,6 +33,8 @@ public sealed record SessionStatus(
     string OperatingMode,
     bool CampActivity,
     double? CampSnrDb,
+    IReadOnlyList<double> CampSnrHistory,
+    int CampSquelch,
     CampTune? Camp,
     int CampRevision,
     IReadOnlyList<AprsWeatherStation> WeatherStations,
@@ -173,8 +175,13 @@ public sealed partial class RadioSession(
     private string _operatingMode = "explore";
     private bool _campActivity;
     private double? _campSnrDb;
+    private readonly List<double> _campSnrHistory = [];
+    private double _campSnrSmooth = -40;
+    private long _campSnrLastMs;
     private CampTune? _campTune;
     private int _campRevision;
+    private const int CampSnrHistoryMax = 240;
+    private const int CampSnrSampleMs = 100;
     private readonly HashSet<string> _announcedCalls = new(StringComparer.OrdinalIgnoreCase);
     private bool _callsignHooks;
     private int _campSampleRate = 48_000;
@@ -214,6 +221,8 @@ public sealed partial class RadioSession(
                     _operatingMode,
                     _campActivity,
                     _campSnrDb,
+                    _campSnrHistory.ToArray(),
+                    Volatile.Read(ref _campSquelch),
                     _campTune,
                     _campRevision,
                     SnapshotWeatherStations(),
@@ -255,6 +264,33 @@ public sealed partial class RadioSession(
     public void SetCampSquelch(int value)
     {
         Volatile.Write(ref _campSquelch, Math.Clamp(value, 0, 100));
+    }
+
+    /// <summary>Clear the Camp SNR strip. Caller must hold <see cref="_statusGate"/>.</summary>
+    private void ClearCampSnrHistoryLocked()
+    {
+        _campSnrHistory.Clear();
+        _campSnrDb = null;
+        _campSnrSmooth = -40;
+        _campSnrLastMs = 0;
+    }
+
+    /// <summary>
+    /// Record a smoothed SNR point about every 100 ms for the Camp history graph.
+    /// Caller must hold <see cref="_statusGate"/>.
+    /// </summary>
+    private void NoteCampSnrLocked(double snrDb)
+    {
+        long now = Environment.TickCount64;
+        _campSnrDb = snrDb;
+        // Light EMA so the strip curves instead of stair-stepping on noisy blocks.
+        _campSnrSmooth = 0.72 * _campSnrSmooth + 0.28 * snrDb;
+        if (_campSnrLastMs != 0 && now - _campSnrLastMs < CampSnrSampleMs)
+            return;
+        _campSnrLastMs = now;
+        _campSnrHistory.Add(Math.Clamp(_campSnrSmooth, -40, 60));
+        while (_campSnrHistory.Count > CampSnrHistoryMax)
+            _campSnrHistory.RemoveAt(0);
     }
 
     public void NoteCampIdle(string message)
@@ -329,7 +365,7 @@ public sealed partial class RadioSession(
         {
             _campTune = null;
             _campActivity = false;
-            _campSnrDb = null;
+            ClearCampSnrHistoryLocked();
         }
 
         if (request is null || _device is null)
@@ -347,6 +383,7 @@ public sealed partial class RadioSession(
                     lock (_statusGate)
                     {
                         _campActivity = false;
+                        ClearCampSnrHistoryLocked();
                         _campTune = new CampTune(request.EntryId, request.Label, request.FrequencyHz, request.Mode, false, _campSampleRate);
                     }
 
@@ -373,7 +410,7 @@ public sealed partial class RadioSession(
                         {
                             _campTune = null;
                             _campActivity = false;
-                            _campSnrDb = null;
+                            ClearCampSnrHistoryLocked();
                         }
                     }
                 }

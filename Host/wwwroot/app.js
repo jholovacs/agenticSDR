@@ -135,6 +135,8 @@ let campRevision = -1;
 let scheduleView = null;
 let editingId = null;
 let liveGain = null;
+/** Page playback level 0..1. Kept even when no AudioContext is open yet. */
+let pageVolume01 = 0.8;
 const mp3Frame = 1152;
 let operatingRadio = false;
 let deviceOpen = false;
@@ -1060,6 +1062,10 @@ function stopLivePlayback() {
   liveStarting = false;
   listeningHz = null;
   listeningMode = "";
+  if (liveGain) {
+    try { liveGain.disconnect(); } catch { /* already gone */ }
+    liveGain = null;
+  }
   if (liveAudio) {
     liveAudio.close().catch(() => {});
     liveAudio = null;
@@ -1154,15 +1160,34 @@ async function startRecording() {
   paintFoldSummaries();
 }
 
+function pcmChunkHasSignal(samples) {
+  for (let i = 0; i < samples.length; i++) {
+    if (samples[i] !== 0)
+      return true;
+  }
+  return false;
+}
+
+function encodeMp3Frame(encoder, samples) {
+  // lamejs wants a standalone Int16Array of exactly one granule (1152 mono samples).
+  // Short tails and TypedArray subviews otherwise yield MP3s some Windows players reject.
+  const frame = new Int16Array(mp3Frame);
+  if (samples && samples.length)
+    frame.set(samples.subarray(0, Math.min(samples.length, mp3Frame)));
+  return encoder.encodeBuffer(frame);
+}
+
 function appendRecording(samples) {
   if (!recording || samples.length === 0) return;
+  // Camp sends exact digital silence while squelch is closed — skip those gaps.
+  if (operatingMode === "camp" && !pcmChunkHasSignal(samples))
+    return;
   const merged = new Int16Array(recording.pending.length + samples.length);
   merged.set(recording.pending, 0);
   merged.set(samples, recording.pending.length);
   let offset = 0;
   while (merged.length - offset >= mp3Frame) {
-    const frame = merged.subarray(offset, offset + mp3Frame);
-    const mp3 = recording.encoder.encodeBuffer(frame);
+    const mp3 = encodeMp3Frame(recording.encoder, merged.subarray(offset, offset + mp3Frame));
     if (mp3.length) queueMp3(recording, mp3);
     offset += mp3Frame;
   }
@@ -1216,12 +1241,14 @@ async function endRecording(discard) {
   if (!rec) return null;
   rec.discarded = !!discard;
   if (!discard) {
+    // Zero-pad the final granule so lamejs emits a complete last frame.
     if (rec.pending.length) {
-      const mp3 = rec.encoder.encodeBuffer(rec.pending);
+      const mp3 = encodeMp3Frame(rec.encoder, rec.pending);
       if (mp3.length) queueMp3(rec, mp3);
+      rec.pending = new Int16Array(0);
     }
     const tail = rec.encoder.flush();
-    if (tail.length) queueMp3(rec, tail);
+    if (tail && tail.length) queueMp3(rec, tail);
     flushRecording(rec);
   }
   try {
@@ -1253,11 +1280,12 @@ async function releaseRecording(file, download) {
     if (!download) return;
     const response = await fetch(`/api/recording/${file.id}`);
     if (!response.ok) throw new Error("Could not read the recording.");
-    const blob = await response.blob();
-    if (blob.size === 0) {
+    const raw = await response.arrayBuffer();
+    if (!raw.byteLength) {
       showError("The recording was too short to save.");
       return;
     }
+    const blob = new Blob([raw], { type: "audio/mpeg" });
     downloadFile({ blob, name: file.name });
   } finally {
     await removeRecordingFile(file.id);
@@ -1586,25 +1614,50 @@ async function playPcmStream(body, context, rate, signal, channels = 1) {
     channels,
     liveGain,
     (played, ch) => {
+      applyVolume();
       liveState.textContent = operatingMode === "camp" && !campActivity
         ? "Waiting for activity."
         : `Playing${ch > 1 ? " stereo" : ""} · ${formatListenElapsed(played)}.`;
     },
-    recording ? appendRecording : null
+    recording ? appendRecording : null,
+    () => pageVolume01
   );
 }
 
 function ensureGain(context) {
+  if (liveGain) {
+    try { liveGain.disconnect(); } catch { /* already gone */ }
+  }
   liveGain = context.createGain();
-  liveGain.connect(context.destination);
   applyVolume();
   return liveGain;
 }
 
-function applyVolume() {
+function readVolumeSlider() {
   const slider = document.querySelector("#volume");
-  const level = Number(slider.value);
-  if (liveGain) liveGain.gain.value = Number.isFinite(level) ? level / 100 : 0.8;
+  const raw = Number(slider?.value);
+  if (!Number.isFinite(raw))
+    return pageVolume01;
+  return Math.max(0, Math.min(1, raw / 100));
+}
+
+function applyVolume() {
+  pageVolume01 = readVolumeSlider();
+  if (!liveGain)
+    return;
+  const ctx = liveGain.context;
+  try {
+    const t = ctx.currentTime;
+    liveGain.gain.cancelScheduledValues(t);
+    liveGain.gain.setValueAtTime(pageVolume01, t);
+  } catch {
+    try { liveGain.gain.value = pageVolume01; } catch { /* context closed */ }
+  }
+  // Disconnect from speakers when muted so open squelch cannot leak through the graph.
+  try { liveGain.disconnect(); } catch { /* already disconnected */ }
+  if (pageVolume01 > 0) {
+    try { liveGain.connect(ctx.destination); } catch { /* context closed */ }
+  }
 }
 
 function loadVolume() {
@@ -1616,6 +1669,8 @@ function loadVolume() {
   if (window.DeskPanels?.loadUiPrefs) {
     DeskPanels.loadUiPrefs().then((prefs) => {
       if (prefs.volume == null || !Number.isFinite(Number(prefs.volume))) return;
+      // localStorage already has a choice for this browser — don't clobber a mute with a desk default.
+      if (raw != null) return;
       slider.value = String(Math.max(0, Math.min(100, Number(prefs.volume))));
       try { localStorage.setItem("agentic-sdr-volume", slider.value); } catch { /* ignore */ }
       applyVolume();
@@ -1663,6 +1718,9 @@ function paintCampControls(status) {
 
 const snrMeterMin = -10;
 const snrMeterMax = 40;
+const campSnrHistoryMax = 240;
+/** @type {number[]} smoothed SNR samples from the host (~10 Hz) */
+let campSnrHistory = [];
 
 function squelchThresholdDb(squelch) {
   const level = Math.max(0, Math.min(100, Number(squelch) || 0));
@@ -1670,30 +1728,137 @@ function squelchThresholdDb(squelch) {
   return 10 * Math.log10(1.5 * Math.pow(32, level / 100));
 }
 
+function snrNorm(db) {
+  return Math.max(0, Math.min(1, (db - snrMeterMin) / (snrMeterMax - snrMeterMin)));
+}
+
+function clearCampSnrCanvas() {
+  const canvas = document.querySelector("#camp-snr-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.fillStyle = "#1a1612";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+/** Build a smooth path through SNR points (midpoint quadratic curve). */
+function campSnrCurvePath(ctx, points, w, h) {
+  if (points.length === 0) return;
+  const n = Math.max(points.length - 1, 1);
+  const yAt = (i) => h - snrNorm(points[i]) * (h - 2);
+  const xAt = (i) => (i / n) * (w - 1);
+  ctx.moveTo(xAt(0), yAt(0));
+  if (points.length === 1) {
+    ctx.lineTo(xAt(0), yAt(0));
+    return;
+  }
+  for (let i = 1; i < points.length; i++) {
+    const x0 = xAt(i - 1);
+    const y0 = yAt(i - 1);
+    const x1 = xAt(i);
+    const y1 = yAt(i);
+    const mx = (x0 + x1) / 2;
+    const my = (y0 + y1) / 2;
+    ctx.quadraticCurveTo(x0, y0, mx, my);
+  }
+  const last = points.length - 1;
+  ctx.quadraticCurveTo(xAt(last), yAt(last), xAt(last), yAt(last));
+}
+
+function drawCampSnrWaterfall(thresholdDb) {
+  const canvas = document.querySelector("#camp-snr-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.fillStyle = "#1a1612";
+  ctx.fillRect(0, 0, w, h);
+
+  const threshold = Number.isFinite(thresholdDb)
+    ? thresholdDb
+    : squelchThresholdDb(document.querySelector("#camp-squelch")?.value);
+  const ty = h - snrNorm(threshold) * (h - 2);
+
+  // Soft band above the squelch mark.
+  ctx.fillStyle = "rgba(198, 222, 122, 0.05)";
+  ctx.fillRect(0, 0, w, Math.max(0, ty));
+
+  if (campSnrHistory.length > 0) {
+    const latest = campSnrHistory[campSnrHistory.length - 1];
+    const above = latest >= threshold;
+    ctx.beginPath();
+    campSnrCurvePath(ctx, campSnrHistory, w, h);
+    const lastX = w - 1;
+    ctx.lineTo(lastX, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fillStyle = above ? "rgba(198, 222, 122, 0.22)" : "rgba(230, 160, 74, 0.16)";
+    ctx.fill();
+
+    ctx.beginPath();
+    campSnrCurvePath(ctx, campSnrHistory, w, h);
+    ctx.strokeStyle = above ? "rgba(198, 222, 122, 0.95)" : "rgba(230, 160, 74, 0.85)";
+    ctx.lineWidth = 1.75;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.stroke();
+  }
+
+  ctx.save();
+  ctx.strokeStyle = "rgba(244, 236, 223, 0.55)";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(0, ty);
+  ctx.lineTo(w, ty);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.strokeStyle = "rgba(230, 160, 74, 0.35)";
+  ctx.beginPath();
+  ctx.moveTo(w - 0.5, 0);
+  ctx.lineTo(w - 0.5, h);
+  ctx.stroke();
+}
+
 function paintCampSnr(status) {
   const meter = document.querySelector("#camp-snr");
-  const fill = document.querySelector("#camp-snr-fill");
-  const mark = document.querySelector("#camp-snr-mark");
   const label = document.querySelector("#camp-snr-label");
-  if (!meter || !fill || !mark || !label) return;
+  if (!meter || !label) return;
   const camping = operatingMode === "camp" && campingActive(status);
   meter.hidden = !camping;
   if (!camping) {
-    fill.style.width = "0%";
+    campSnrHistory = [];
     label.textContent = "— dB";
+    clearCampSnrCanvas();
     return;
   }
 
   const snr = Number(status.campSnrDb);
-  const shown = Number.isFinite(snr) ? snr : snrMeterMin;
-  const pct = Math.max(0, Math.min(100, ((shown - snrMeterMin) / (snrMeterMax - snrMeterMin)) * 100));
-  fill.style.width = `${pct}%`;
-  fill.classList.toggle("open", !!status.campActivity);
-  label.textContent = Number.isFinite(snr) ? `${shown.toFixed(0)} dB` : "— dB";
+  const squelchLevel = Number.isFinite(Number(status.campSquelch))
+    ? Number(status.campSquelch)
+    : Number(document.querySelector("#camp-squelch")?.value);
+  const threshold = squelchThresholdDb(squelchLevel);
+  const above = Number.isFinite(snr) && snr >= threshold;
 
-  const threshold = squelchThresholdDb(document.querySelector("#camp-squelch")?.value);
-  const markPct = Math.max(0, Math.min(100, ((threshold - snrMeterMin) / (snrMeterMax - snrMeterMin)) * 100));
-  mark.style.left = `${markPct}%`;
+  // Prefer the host's ~10 Hz history; fall back to one point per status poll.
+  const remote = Array.isArray(status.campSnrHistory)
+    ? status.campSnrHistory.map(Number).filter(Number.isFinite)
+    : null;
+  if (remote && remote.length) {
+    campSnrHistory = remote.slice(-campSnrHistoryMax);
+  } else if (Number.isFinite(snr)) {
+    campSnrHistory.push(snr);
+    if (campSnrHistory.length > campSnrHistoryMax)
+      campSnrHistory.splice(0, campSnrHistory.length - campSnrHistoryMax);
+  }
+
+  label.textContent = Number.isFinite(snr)
+    ? `${snr.toFixed(0)} dB${status.campActivity ? (above ? "" : " · hang") : " · quiet"}`
+    : "— dB";
+  drawCampSnrWaterfall(threshold);
 }
 
 let stationMapController = null;
@@ -2249,13 +2414,13 @@ const tips = {
   "map-daynight": `Shades the night side of Earth from the ${wiki("Solar_terminator", "solar terminator")}, computed locally from the clock (declination and equation of time). No internet required. The sun mark is the subsolar point. Handy for HF grey-line planning.`,
   "station-map-popout": `Opens a full-window station map you can drag to another screen. Same local basemap and RF-heard station list — no internet tiles.`,
   "station-map-home": `Your house location for the station map. Enter latitude/longitude or a Maidenhead grid (for example DM62). Pins and the legend show distance from this point.`,
-  record: "Records the audio you are hearing. Stopping asks whether to download the MP3, then the temporary file is removed.",
+  record: "Records the audio you are hearing. In Camp, only open-squelch audio is kept (quiet gaps are skipped). Stopping asks whether to download the MP3, then the temporary file is removed.",
   transcript: `Downloads ${wiki("Morse_code", "Morse")}, ${wiki("FT8", "FT8")}, ${wiki("Radio_Data_System", "RDS")}, and ${wiki("Speech_recognition", "speech")} text as XML, with the time and which decoder wrote each line.`,
   decoded: `Letters from ${wiki("Morse_code", "Morse")}, messages from ${wiki("FT8", "FT8")} / JS8 / ${wiki("WSPR", "WSPR")} / Olivia / JTTY / VarAC (xara/zara monitor), ${wiki("Speech_recognition", "speech")}, DMR talkgroup / radio ID / alias text, D-STAR callsigns / slow-data text, and broadcast-FM ${wiki("Radio_Data_System", "RDS")} name and radio text.`,
   "operating-mode": "Explore scans and listens with the audio on. Camp is the camping workspace: camping starts when you press Camp, or when a schedule window is due.",
-  volume: "How loud this page plays the radio. Camping stays silent until there is activity, then uses this level.",
-  squelch: "How strong a station must be before Camp opens the speaker. Low is open; high stays quiet until a clear signal. The mark on the SNR meter is this threshold.",
-  "camp-snr": "Live signal-to-noise on the camped channel versus nearby empty channels. The speaker opens when the bar crosses the squelch mark.",
+  volume: "How loud this page plays the radio. Zero is mute — even when Camp squelch opens. Camping stays silent until there is activity, then uses this level.",
+  squelch: "How strong a station must be before Camp opens the speaker on phone and CW (and Morse/speech with it). Digital modes ignore squelch so decode keeps running. Low is open; high stays quiet until a clear signal. Opens only after SNR clears the dashed line for a moment; closes soon after it falls back.",
+  "camp-snr": `Scrolling ${wiki("Signal-to-noise_ratio", "SNR")} history for the camped channel (~10 samples/s, smoothed). Newer samples are on the right. The curve fills above the dashed squelch line when the gate would open.`,
   schedule: "Optional times to camp on. A due window can start camping while you are in Camp. You can also press Camp on a frequency and leave this empty.",
   "schedule-label": "A short name for this watch, such as NOAA.",
   "schedule-freq": "The frequency to tune when this entry is on.",
@@ -2520,12 +2685,8 @@ document.querySelector("#volume").addEventListener("input", () => {
 });
 document.querySelector("#camp-squelch").addEventListener("input", () => {
   const value = Number(document.querySelector("#camp-squelch").value);
-  const mark = document.querySelector("#camp-snr-mark");
-  if (mark) {
-    const threshold = squelchThresholdDb(value);
-    const markPct = Math.max(0, Math.min(100, ((threshold - snrMeterMin) / (snrMeterMax - snrMeterMin)) * 100));
-    mark.style.left = `${markPct}%`;
-  }
+  if (campSnrHistory.length)
+    drawCampSnrWaterfall(squelchThresholdDb(value));
   api("/api/camp/squelch", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },

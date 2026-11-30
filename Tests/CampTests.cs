@@ -169,6 +169,23 @@ public class CampTests
     }
 
     [Fact]
+    public void Squelch_applies_to_phone_and_cw_not_digital()
+    {
+        Assert.True(ChannelActivity.SquelchApplies(RadioMode.Nbfm));
+        Assert.True(ChannelActivity.SquelchApplies(RadioMode.Wbfm));
+        Assert.True(ChannelActivity.SquelchApplies(RadioMode.Am));
+        Assert.True(ChannelActivity.SquelchApplies(RadioMode.Usb));
+        Assert.True(ChannelActivity.SquelchApplies(RadioMode.Lsb));
+        Assert.True(ChannelActivity.SquelchApplies(RadioMode.Cw));
+        Assert.False(ChannelActivity.SquelchApplies(RadioMode.Ft8));
+        Assert.False(ChannelActivity.SquelchApplies(RadioMode.Js8));
+        Assert.False(ChannelActivity.SquelchApplies(RadioMode.Olivia));
+        Assert.False(ChannelActivity.SquelchApplies(RadioMode.Packet));
+        Assert.False(ChannelActivity.SquelchApplies(RadioMode.Dmr));
+        Assert.False(ChannelActivity.SquelchApplies(RadioMode.M17));
+    }
+
+    [Fact]
     public void Measure_reports_higher_snr_on_the_tone_than_on_noise()
     {
         const double rate = 48_000;
@@ -180,13 +197,45 @@ public class CampTests
     [Fact]
     public void Activity_stays_open_through_a_short_dip()
     {
-        var hold = new ActivityHold();
+        var hold = new ActivityHold(hangSeconds: 0.5, openAfterBlocks: 1);
         hold.Observe(true, 1000, 48_000);
         Assert.True(hold.Active);
         hold.Observe(false, 1000, 48_000);
         Assert.True(hold.Active);
         hold.Observe(false, 48_000, 48_000);
         Assert.False(hold.Active);
+    }
+
+    [Fact]
+    public void Activity_needs_a_few_blocks_before_opening()
+    {
+        var hold = new ActivityHold(hangSeconds: 0.5, openAfterBlocks: 3);
+        hold.Observe(true, 1000, 48_000);
+        Assert.False(hold.Active);
+        hold.Observe(true, 1000, 48_000);
+        Assert.False(hold.Active);
+        hold.Observe(true, 1000, 48_000);
+        Assert.True(hold.Active);
+    }
+
+    [Fact]
+    public void Activity_default_hang_closes_within_about_a_second()
+    {
+        var hold = new ActivityHold(hangSeconds: 0.5, openAfterBlocks: 1);
+        hold.Observe(true, 1000, 48_000);
+        Assert.True(hold.Active);
+        hold.Observe(false, 48_000, 48_000);
+        Assert.False(hold.Active);
+    }
+
+    [Fact]
+    public void Measure_heard_matches_snr_versus_threshold()
+    {
+        const double rate = 48_000;
+        Complex[] tone = Tone(12_000, rate, 8_000, 0.8);
+        (bool heard, double snrDb) = ChannelActivity.Measure(tone, rate, 8_000, 1_000, squelch: 50);
+        double threshold = ChannelActivity.ThresholdDb(50);
+        Assert.Equal(snrDb >= threshold, heard);
     }
 
     private static CampEntry Entry(string id, string? start, string? end, int[]? days = null, double frequency = 146_520_000) =>

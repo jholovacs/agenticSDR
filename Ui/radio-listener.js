@@ -77,7 +77,10 @@
     return 1;
   }
 
-  async function playPcmStream(body, context, rate, signal, channels, liveGain, onProgress, onSamples) {
+  /**
+   * @param {() => number} [getVolume] optional 0..1 page volume; preferred over reading GainNode.value
+   */
+  async function playPcmStream(body, context, rate, signal, channels, liveGain, onProgress, onSamples, getVolume) {
     const ch = Math.max(1, Math.min(2, Math.round(Number(channels)) || 1));
     const sourceRate = Number(rate) || context.sampleRate || 48000;
     const playRate = context.sampleRate || sourceRate;
@@ -86,6 +89,8 @@
     let pending = new Uint8Array(0);
     let nextTime = context.currentTime + 0.15;
     let played = 0;
+    // Fail-closed sink if the caller did not pass a live gain node.
+    let muteSink = null;
     while (!signal.aborted) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -107,6 +112,25 @@
         if (pcm) pcm[i] = (mix / ch) | 0;
       }
       if (pcm) onSamples(pcm);
+
+      // Slider level is authoritative. GainNode.value can lag setValueAtTime and leak audio.
+      let level = typeof getVolume === "function" ? Number(getVolume()) : NaN;
+      if (!Number.isFinite(level)) {
+        level = liveGain && liveGain.context === context
+          ? Number(liveGain.gain.value)
+          : 0;
+      }
+      level = Math.max(0, Math.min(1, level));
+      if (!(level > 0)) {
+        for (let c = 0; c < ch; c++)
+          source[c].fill(0);
+      } else if (level < 0.999) {
+        for (let c = 0; c < ch; c++) {
+          const channel = source[c];
+          for (let i = 0; i < channel.length; i++)
+            channel[i] *= level;
+        }
+      }
 
       let buffer;
       if (Math.abs(playRate - sourceRate) < 1) {
@@ -130,7 +154,16 @@
 
       const node = context.createBufferSource();
       node.buffer = buffer;
-      node.connect(liveGain || context.destination);
+      let sink = liveGain && liveGain.context === context ? liveGain : null;
+      if (!sink) {
+        if (!muteSink) {
+          muteSink = context.createGain();
+          muteSink.gain.value = 0;
+          // Intentionally not connected to destination.
+        }
+        sink = muteSink;
+      }
+      node.connect(sink);
       node.onended = () => {
         try { node.disconnect(); } catch { /* already gone */ }
       };
@@ -331,17 +364,34 @@
       options.volume.addEventListener("input", applyVolume);
     }
 
+    let pageVolume01 = 0.8;
+
     function applyVolume() {
-      const level = Number(options.volume?.value);
-      if (Number.isFinite(level))
-        localStorage.setItem(volumeKey, String(level));
-      if (liveGain)
-        liveGain.gain.value = Number.isFinite(level) ? level / 100 : 0.8;
+      const raw = Number(options.volume?.value);
+      const level = Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 80;
+      localStorage.setItem(volumeKey, String(level));
+      pageVolume01 = level / 100;
+      if (!liveGain)
+        return;
+      const ctx = liveGain.context;
+      try {
+        const t = ctx.currentTime;
+        liveGain.gain.cancelScheduledValues(t);
+        liveGain.gain.setValueAtTime(pageVolume01, t);
+      } catch {
+        try { liveGain.gain.value = pageVolume01; } catch { /* context closed */ }
+      }
+      try { liveGain.disconnect(); } catch { /* already disconnected */ }
+      if (pageVolume01 > 0) {
+        try { liveGain.connect(ctx.destination); } catch { /* context closed */ }
+      }
     }
 
     function ensureGain(context) {
+      if (liveGain) {
+        try { liveGain.disconnect(); } catch { /* already gone */ }
+      }
       liveGain = context.createGain();
-      liveGain.connect(context.destination);
       applyVolume();
       return liveGain;
     }
@@ -538,12 +588,14 @@
           channels,
           liveGain,
           (played, ch) => {
+            applyVolume();
             if (options.liveState)
               options.liveState.textContent = `Playing${ch > 1 ? " stereo" : ""} · ${formatListenElapsed(played)}.`;
             if (options.onPcmProgress)
               options.onPcmProgress(played, ch);
           },
-          options.onSamples || null
+          options.onSamples || null,
+          () => pageVolume01
         );
       } catch (ex) {
         if (ex.name !== "AbortError")

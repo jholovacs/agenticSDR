@@ -111,7 +111,7 @@ public sealed partial class RadioSession
                     _campSampleRate = demod.PlaybackRate;
                     _campChannels = demod.Channels;
                     _campActivity = false;
-                    _campSnrDb = null;
+                    ClearCampSnrHistoryLocked();
                     string heard = CampSchedule.Canonical(mode);
                     _campTune = (_campTune ?? new CampTune(null, null, tuneHz, heard, false, demod.PlaybackRate))
                         with { FrequencyHz = tuneHz, Mode = heard, Activity = false, SampleRate = demod.PlaybackRate };
@@ -434,6 +434,9 @@ public sealed partial class RadioSession
         var nextText = DateTime.UtcNow + TimeSpan.FromSeconds(1);
         float level = 0.05f;
         var activity = new ActivityHold();
+        var preroll = new List<float>();
+        int prerollMax = Math.Max(rate, rate * 3 / 2); // ~1.5 s lead-in so Morse sees the start of a burst
+        bool wasAudible = !(squelch && ChannelActivity.SquelchApplies(mode));
         bool stereoNoted = false;
         bool sca67Noted = false;
         bool sca92Noted = false;
@@ -585,6 +588,7 @@ public sealed partial class RadioSession
             }
 
             bool audible = true;
+            bool applySquelch = squelch && ChannelActivity.SquelchApplies(mode);
             if (squelch)
             {
                 int squelchLevel = Volatile.Read(ref _campSquelch);
@@ -594,29 +598,45 @@ public sealed partial class RadioSession
                     dmrOffsetHz,
                     ChannelActivity.WidthHz(mode),
                     squelchLevel);
-                bool heard = framed || channelHeard;
-                bool was = activity.Active;
-                activity.Observe(heard, samples, (int)device.SampleRateHz);
-                audible = activity.Active;
-                lock (_statusGate)
+                if (applySquelch)
                 {
-                    _campSnrDb = snrDb;
-                    if (activity.Active != was)
+                    bool heard = framed || channelHeard;
+                    bool was = activity.Active;
+                    activity.Observe(heard, samples, (int)device.SampleRateHz);
+                    audible = activity.Active;
+                    lock (_statusGate)
                     {
+                        NoteCampSnrLocked(snrDb);
+                        // Publish every block so the graph matches the gate, not only on edges.
                         _campActivity = activity.Active;
                         if (_campTune is not null)
                             _campTune = _campTune with { Activity = activity.Active };
                     }
-                }
 
-                if (activity.Active != was)
+                    if (activity.Active != was)
+                    {
+                        SetStatus(
+                            "listening",
+                            1,
+                            activity.Active
+                                ? $"Activity at {stationHz / 1e6:0.000000} MHz ({mode})."
+                                : $"Camped on {stationHz / 1e6:0.000000} MHz ({mode}), waiting for activity.");
+                    }
+                }
+                else
                 {
-                    SetStatus(
-                        "listening",
-                        1,
-                        activity.Active
-                            ? $"Activity at {stationHz / 1e6:0.000000} MHz ({mode})."
-                            : $"Camped on {stationHz / 1e6:0.000000} MHz ({mode}), waiting for activity.");
+                    // Digital modes: report SNR for the meter, but never mute speaker or filters.
+                    audible = true;
+                    lock (_statusGate)
+                    {
+                        NoteCampSnrLocked(snrDb);
+                        if (!_campActivity)
+                        {
+                            _campActivity = true;
+                            if (_campTune is not null)
+                                _campTune = _campTune with { Activity = true };
+                        }
+                    }
                 }
             }
 
@@ -640,28 +660,49 @@ public sealed partial class RadioSession
             await WritePcmAsync(output, fanout, fresh, level, audible, cancellationToken);
             level = NextLevel(level, fresh);
 
+            // Hot-swappable: pipeline editor updates replace this mid-listen.
+            SignalChain? chain = CurrentLiveChain();
+
+            // Phone/CW squelch: mute speaker (above) and gate Morse/speech. Keep a short preroll
+            // while closed so the start of a burst is not chopped when the gate opens.
+            // Digital decode (FT8 slots, packet, Ribbit, side Olivia, …) always keeps running.
+            bool feedPhoneFilters = audible;
+            float[] phoneMono = mode == RadioMode.Cw || !voice
+                ? fresh
+                : (demod.Channels > 1 ? DownmixAudio(fresh, demod.Channels) : fresh);
+            if (applySquelch && !feedPhoneFilters)
+            {
+                AppendLimited(preroll, phoneMono, prerollMax);
+                if (wasAudible)
+                {
+                    recent.Clear();
+                    nextMorse = DateTime.UtcNow;
+                    nextText = DateTime.UtcNow;
+                }
+            }
+            else if (applySquelch && feedPhoneFilters && !wasAudible)
+            {
+                recent.Clear();
+                if (preroll.Count > 0)
+                {
+                    recent.AddRange(preroll);
+                    preroll.Clear();
+                }
+
+                // Submit promptly once the gate opens so a short CW ID is not waiting a full second.
+                nextMorse = DateTime.UtcNow;
+                nextText = DateTime.UtcNow;
+            }
+
+            wasAudible = feedPhoneFilters;
+
             // Enqueue decode work only — never run Olivia/packet/VarAC on this pump thread.
             packetWorker?.TryEnqueue(fresh);
             if (ribbitWorker is not null && mode is RadioMode.Ribbit or RadioMode.Nbfm or RadioMode.Packet)
                 ribbitWorker.TryEnqueue(fresh);
             varacWorker?.TryEnqueue(fresh);
 
-            packetWorker?.Drain((kind, text) =>
-            {
-                if (kind == "packet")
-                    AppendPacket(text);
-            });
-            ribbitWorker?.Drain((kind, text) =>
-            {
-                if (mode is RadioMode.Nbfm or RadioMode.Packet)
-                    AppendNote(text + " — switch mode to Ribbit to keep decoding.");
-                else
-                    AppendRibbit(text);
-            });
-            varacWorker?.Drain((_, text) => AppendDigiLines(RadioMode.Varac, text, ref digiHeader));
-
-            // Hot-swappable: pipeline editor updates replace this mid-listen.
-            SignalChain? chain = CurrentLiveChain();
+            digiHeader = DrainLiveWorkers(packetWorker, ribbitWorker, varacWorker, mode, digiHeader);
 
             if (mode == RadioMode.Wbfm)
             {
@@ -692,10 +733,9 @@ public sealed partial class RadioSession
                         AppendNote("SCA 92 kHz present — choose it under Secondary channel.");
                 }
 
-                if (chain is not null && (rdsLines.Length > 0 || DateTime.UtcNow >= nextText))
+                if (feedPhoneFilters && chain is not null && (rdsLines.Length > 0 || DateTime.UtcNow >= nextText))
                 {
-                    float[] mono = demod.Channels > 1 ? DownmixAudio(fresh, demod.Channels) : fresh;
-                    AppendLimited(recent, mono, remember);
+                    AppendLimited(recent, phoneMono, remember);
                     if (recent.Count >= rate && DateTime.UtcNow >= nextText)
                     {
                         var frame = SignalFrame.FromAudio(recent.ToArray(), rate, 1);
@@ -710,7 +750,7 @@ public sealed partial class RadioSession
             if (chain is not null)
                 PublishPipelineTexts(chain, mode, ref digiHeader);
 
-            if (mode == RadioMode.Cw && chain is not null)
+            if (feedPhoneFilters && mode == RadioMode.Cw && chain is not null)
             {
                 AppendLimited(recent, fresh, remember);
                 if (DateTime.UtcNow >= nextText)
@@ -719,10 +759,9 @@ public sealed partial class RadioSession
                     nextText = DateTime.UtcNow + TimeSpan.FromSeconds(1);
                 }
             }
-            else if (voice && mode != RadioMode.Wbfm && chain is not null)
+            else if (feedPhoneFilters && voice && mode != RadioMode.Wbfm && chain is not null)
             {
-                float[] mono = demod.Channels > 1 ? DownmixAudio(fresh, demod.Channels) : fresh;
-                AppendLimited(recent, mono, sideband ? 8 * rate : remember);
+                AppendLimited(recent, phoneMono, sideband ? 8 * rate : remember);
                 if (recent.Count >= rate && DateTime.UtcNow >= nextMorse)
                 {
                     TrySubmitLive(chain, SignalFrame.FromAudio(recent.ToArray(), rate));
@@ -844,6 +883,30 @@ public sealed partial class RadioSession
                 }
             }
         }
+    }
+
+    private bool DrainLiveWorkers(
+        LiveDecodeWorker? packetWorker,
+        LiveDecodeWorker? ribbitWorker,
+        LiveDecodeWorker? varacWorker,
+        RadioMode mode,
+        bool digiHeader)
+    {
+        bool header = digiHeader;
+        packetWorker?.Drain((kind, text) =>
+        {
+            if (kind == "packet")
+                AppendPacket(text);
+        });
+        ribbitWorker?.Drain((kind, text) =>
+        {
+            if (mode is RadioMode.Nbfm or RadioMode.Packet)
+                AppendNote(text + " — switch mode to Ribbit to keep decoding.");
+            else
+                AppendRibbit(text);
+        });
+        varacWorker?.Drain((_, text) => AppendDigiLines(RadioMode.Varac, text, ref header));
+        return header;
     }
 
     private static async Task WritePcmAsync(Stream? output, CampFanout? fanout, float[] samples, float level, bool audible, CancellationToken cancellationToken)
