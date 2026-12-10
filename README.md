@@ -4,7 +4,7 @@ A receive-only amateur-radio listener for USB SDRs. One .NET process owns the ra
 
 New to SDRs? Read [GUIDE.md](GUIDE.md) first. It defines the terms used on the page and in the code, in plain language, and walks through Explore, Camp, scanning, and each mode. Hover tips on the page repeat the short forms of those ideas. Comments on each class and interface say the same thing next to the code.
 
-The bring-up radio is a Nooelec NESDR SMArt v5 (RTL2832U). It tunes about 100 kHz–1.75 GHz. The driver switches to Q-branch direct sampling below 24 MHz, which needs an HF antenna. A short VHF whip is enough for 2 m and 70 cm. LimeSDR-USB opens through LimeSuiteNG (receive only). Other USB radios open through SoapySDR when that library and the matching module are installed.
+The bring-up radio is a Nooelec NESDR SMArt v5 (RTL2832U). It tunes about 100 kHz–1.75 GHz. The driver switches to Q-branch direct sampling below 24 MHz, which needs an HF antenna. A short VHF whip is enough for 2 m and 70 cm. LimeSDR-USB opens through LimeSuiteNG (receive only). Hermes Lite 2 and RadioBerry on the LAN open through the built-in openHPSDR Protocol 1 client. Other USB radios open through SoapySDR when that library and the matching module are installed.
 
 ## What it does
 
@@ -123,14 +123,16 @@ Windows **librtlsdr** (GPL) is committed under `native/` as `rtlsdr.dll` plus `p
 - Linux: `sudo apt install librtlsdr-dev` (or the `rtl-sdr` package).
 - macOS: `brew install librtlsdr`.
 
-## Other USB radios
+## Other radios (USB and network)
 
-SoapySDR is the path for radios that are not RTL2832U dongles and not opened through LimeSuiteNG. This program does not ship vendor SDKs. Install SoapySDR, then the module for the radio, and `list_devices` will show it. An RTL dongle that librtlsdr already listed is not listed a second time. LimeSDR-USB uses LimeSuiteNG (RX only), not SoapyLMS7.
+SoapySDR is the path for radios that are not RTL2832U dongles, not LimeSuiteNG, and not Hermes Lite on the LAN. This program does not ship vendor SDKs. Install SoapySDR, then the module for the radio, and `list_devices` will show it. An RTL dongle that librtlsdr already listed is not listed a second time. LimeSDR-USB uses LimeSuiteNG (RX only), not SoapyLMS7. Hermes Lite 2 and a RadioBerry that advertises as Hermes Lite are discovered on UDP port 1024 (Protocol 1 / Metis). Local `driver=radioberry` on the Pi is a separate Soapy module.
 
 | Radio | How it opens |
 | --- | --- |
 | RTL2832U / NESDR | Built-in `librtlsdr` |
 | LimeSDR USB / Mini | Built-in LimeSuiteNG (receive only) |
+| Hermes Lite 2 / RadioBerry (LAN) | Built-in Metis Protocol 1 client |
+| RadioBerry (local on Pi) | SoapyRadioberry / `soapysdr-module-radioberry` |
 | Airspy R2, Mini | SoapyAirspy |
 | Airspy HF+, Discovery | SoapyAirspyHF |
 | HackRF One, Jawbreaker, rad1o | SoapyHackRF |

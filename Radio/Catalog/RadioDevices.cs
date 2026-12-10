@@ -1,8 +1,9 @@
 namespace AgenticSdr.Radio;
 
 /// <summary>
-/// The list of USB radios and the way to open one of them.
+/// The list of radios and the way to open one of them.
 /// RTL-SDR dongles come from librtlsdr. LimeSDR comes from LimeSuiteNG and stays receive-only.
+/// Hermes Lite / RadioBerry on the LAN come from the built-in Protocol 1 Metis client.
 /// Anything else comes from SoapySDR when that library is installed.
 /// A dongle already listed by librtlsdr is not listed a second time.
 /// </summary>
@@ -44,6 +45,13 @@ public static class RadioDevices
             devices.Add(info with { Index = devices.Count });
         }
 
+        foreach (RadioDeviceInfo info in HermesDevice.TryList())
+        {
+            if (devices.Any(existing => SameRadio(existing, info)))
+                continue;
+            devices.Add(info with { Index = devices.Count });
+        }
+
         return devices;
     }
 
@@ -57,6 +65,8 @@ public static class RadioDevices
             return LimeDevice.Inspect(info, preferredSampleRateHz);
         if (info.Driver.Equals("rtlsdr", StringComparison.OrdinalIgnoreCase))
             return RtlSdrDevice.Inspect(info, preferredSampleRateHz, null);
+        if (IsHermesDriver(info.Driver))
+            return HermesDevice.Inspect(info, preferredSampleRateHz);
         return ListedOnly(info);
     }
 
@@ -67,6 +77,8 @@ public static class RadioDevices
             return RtlSdrDevice.Inspect(info, preferredSampleRateHz, rtl);
         if (device is LimeDevice lime)
             return lime.Report(info, preferredSampleRateHz);
+        if (device is HermesDevice hermes)
+            return HermesDevice.Inspect(info, preferredSampleRateHz, hermes);
         return ListedOnly(info, device.Capabilities);
     }
 
@@ -102,11 +114,23 @@ public static class RadioDevices
         if (info.Driver.Equals("rtlsdr", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(info.OpenArgs))
             return RtlSdrDevice.Open(info.DriverIndex, sampleRateHz, gainDb, ppm);
 
+        if (IsHermesDriver(info.Driver))
+        {
+            if (string.IsNullOrWhiteSpace(info.OpenArgs))
+                throw new RadioException($"No open arguments for {info.Name}.");
+            return HermesDevice.Open(info.OpenArgs, sampleRateHz, gainDb, ppm);
+        }
+
         if (string.IsNullOrWhiteSpace(info.OpenArgs))
             throw new RadioException($"No open arguments for {info.Name}.");
 
         return SoapyDevice.Open(info.OpenArgs, sampleRateHz, gainDb, ppm);
     }
+
+    private static bool IsHermesDriver(string? driver) =>
+        driver is not null
+        && (driver.Equals("hermes", StringComparison.OrdinalIgnoreCase)
+            || driver.Equals("hpsdr", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsDuplicateRtl(RadioDeviceInfo info, HashSet<string> rtlSerials)
     {

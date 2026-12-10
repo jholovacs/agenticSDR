@@ -1,12 +1,12 @@
 namespace AgenticSdr.Radio;
 
 /// <summary>
-/// A published USB radio family: the SoapySDR driver key, a short name, the models people buy, and the module to install.
+/// A published radio family: the driver key, a short name, the models people buy, and the module to install.
 /// </summary>
 public sealed record SdrFamily(string Driver, string Name, string Radios, string Module);
 
 /// <summary>
-/// Names for published USB radios. The catalog is a label and an install hint.
+/// Names for published radios. The catalog is a label and an install hint.
 /// A SoapySDR module that is installed but missing from this list still opens.
 /// </summary>
 public static class SdrCatalog
@@ -19,6 +19,8 @@ public static class SdrCatalog
         new("hackrf", "HackRF", "HackRF One, HackRF Jawbreaker, and rad1o", "SoapyHackRF"),
         new("bladerf", "bladeRF", "bladeRF and bladeRF 2.0 micro", "SoapyBladeRF"),
         new("lime", "LimeSDR", "LimeSDR USB, LimeSDR Mini, and LimeSDR Mini 2.0", "LimeSuiteNG, receive only, or SoapyLMS7"),
+        new("hermes", "Hermes Lite", "Hermes Lite 2 and RadioBerry advertising as Hermes Lite on the LAN", "built-in Metis Protocol 1 client"),
+        new("radioberry", "RadioBerry", "RadioBerry local Soapy on the Pi", "SoapyRadioberry / soapysdr-module-radioberry"),
         new("plutosdr", "ADALM-Pluto", "ADALM-Pluto and Pluto+", "SoapyPlutoSDR"),
         new("sdrplay", "SDRplay", "RSP1, RSP1A, RSP2, RSPduo, RSPdx, and RSPdx-R2", "SoapySDRPlay"),
         new("uhd", "USRP", "USRP B200, B210, B200mini, and B205mini", "SoapyUHD"),
