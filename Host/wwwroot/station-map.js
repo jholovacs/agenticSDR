@@ -142,8 +142,9 @@
   function looksLikeWxResidue(text) {
     const t = String(text || "").trim();
     if (!t) return false;
-    // Unparsed APRS weather: ".../...g...t..." or "186/000g002t054..."
+    // Unparsed APRS weather: ".../...g...t...", "186/000g002t054...", or Dire Wolf "c174s001g006t064..."
     return /^(?:\d{3}|\.{3})\/(?:\d{3}|\.{3})/.test(t)
+      || /^c(?:\d{3}|\.{3})s(?:\d{3}|\.{3})/.test(t)
       || /^[gtprPhb](?:-?\d{2,5}|\.{2,5})/.test(t);
   }
 
@@ -168,9 +169,13 @@
       const label = formatDistance(miles);
       if (label) bits.push(`${label} from home`);
     }
-    if (Number.isFinite(station.temperatureF))
+    const hasTemp = Number.isFinite(station.temperatureF);
+    const hasHum = Number.isFinite(station.humidityPercent);
+    const hasWind = Number.isFinite(station.windMph) || Number.isFinite(station.windDegrees);
+    const hasPressure = Number.isFinite(station.pressureMbar) && station.pressureMbar > 0;
+    if (hasTemp)
       bits.push(`temperature ${station.temperatureF} °F`);
-    if (Number.isFinite(station.humidityPercent))
+    if (hasHum)
       bits.push(`humidity ${station.humidityPercent}%`);
     if (Number.isFinite(station.windMph)) {
       if (station.windMph === 0 && (!Number.isFinite(station.windDegrees) || station.windDegrees === 0))
@@ -186,7 +191,7 @@
     }
     if (Number.isFinite(station.gustMph) && station.gustMph > 0)
       bits.push(`gust ${station.gustMph} mph`);
-    if (Number.isFinite(station.pressureMbar) && station.pressureMbar > 0)
+    if (hasPressure)
       bits.push(`pressure ${Number(station.pressureMbar).toFixed(1)} mbar`);
     if (Number.isFinite(station.rainLastHourIn))
       bits.push(station.rainLastHourIn > 0
@@ -196,6 +201,9 @@
       bits.push(`rain 24h ${station.rain24hIn} in`);
     if (Number.isFinite(station.rainSinceMidnightIn) && station.rainSinceMidnightIn > 0)
       bits.push(`rain today ${station.rainSinceMidnightIn} in`);
+    // Complete '_' beacons with ... placeholders still count as weather, but have nothing to plot.
+    if (station.isWeather && !hasTemp && !hasHum && !hasWind && !hasPressure)
+      bits.push("wind/temp/humidity/pressure not in this beacon");
     const age = formatAge(station.heardAt);
     if (age) bits.push(`heard ${age}`);
     return bits;

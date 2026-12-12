@@ -255,7 +255,7 @@ public sealed partial class RadioSession
     private void AppendPacket(string text)
     {
         NoteWeatherFromPacket(text);
-        AppendSpan("packet", AprsExplain.Format(text), "Packet");
+        AppendSpan("packet", AprsExplain.Format(text, DateTimeOffset.UtcNow), "Packet");
     }
 
     private void NoteWeatherFromPacket(string text)

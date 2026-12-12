@@ -58,6 +58,25 @@ public class AprsExplainTests
     }
 
     [Fact]
+    public void Describe_includes_heard_at_utc_stamp()
+    {
+        var heard = new DateTimeOffset(2026, 12, 12, 21, 46, 14, TimeSpan.Zero);
+        string english = AprsExplain.Describe(
+            "KJ5SKJ-13>APDW18,WIDE1-1:!3201.97N/10742.98W_c174s001g006t064r000p000P...h22b10099HA EcoWitt",
+            heard);
+        Assert.Contains("at 2026-12-12 21:46:14 UTC", english, StringComparison.Ordinal);
+        Assert.Contains("KJ5SKJ-13", english, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Describe_includes_aprs_wire_utc_timestamp()
+    {
+        string english = AprsExplain.Describe(
+            "W7SA-12>AP1WWX*,HELIO*,JACKPK*,WIDE2:@210512z3206.21N/11056.22W_186/000g002t054P000r000h66b10130e1w");
+        Assert.Contains("Beacon time day 21 at 05:12 UTC", english, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Phg_decodes_power_and_height()
     {
         string english = AprsExplain.Describe(
@@ -105,6 +124,33 @@ public class AprsExplainTests
     }
 
     [Fact]
+    public void TryParseWeatherReport_reads_direwolf_c_s_wind_prefix()
+    {
+        // KJ5SKJ-13 / EcoWitt via Dire Wolf: wind as cdddsddd instead of ddd/sss.
+        const string raw =
+            "KJ5SKJ-13*>APDW18*,WIDE1-1:!3201.97N/10742.98W_c174s001g006t064r000p000P...h22b10099HA EcoWitt";
+        Assert.True(AprsExplain.TryParseWeatherReport(raw, out AprsWeatherReport report));
+        Assert.StartsWith("KJ5SKJ-13", report.Callsign, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(174, report.WindDegrees);
+        Assert.Equal(1, report.WindMph);
+        Assert.Equal(6, report.GustMph);
+        Assert.Equal(64, report.TemperatureF);
+        Assert.Equal(22, report.HumidityPercent);
+        Assert.Equal(0.0, report.RainLastHourIn);
+        Assert.Equal(0.0, report.Rain24hIn);
+        Assert.Null(report.RainSinceMidnightIn); // P...
+        Assert.Equal(1009.9, report.PressureMbar);
+        Assert.Equal("HA EcoWitt", report.Comment);
+        Assert.InRange(report.LatitudeDegrees, 32.03, 32.04);
+        Assert.InRange(report.LongitudeDegrees, -107.72, -107.71);
+
+        string english = AprsExplain.Describe(raw);
+        Assert.Contains("64 °F", english, StringComparison.Ordinal);
+        Assert.Contains("174°", english, StringComparison.Ordinal);
+        Assert.Contains("1 mph", english, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void TryParseWeatherReport_accepts_dotted_unknown_fields()
     {
         const string raw =
@@ -119,9 +165,14 @@ public class AprsExplainTests
         Assert.Equal(0.0, report.RainLastHourIn);
         Assert.Equal(0.0, report.Rain24hIn);
         Assert.Equal(0.0, report.RainSinceMidnightIn);
-        Assert.Equal("DsVP", report.Comment);
+        Assert.Equal("Davis Vantage Pro", report.Comment);
         Assert.InRange(report.LatitudeDegrees, 32.30, 32.31);
         Assert.InRange(report.LongitudeDegrees, -109.51, -109.50);
+
+        string english = AprsExplain.Describe(raw);
+        Assert.Contains("not reported", english, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no rain last hour", english, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Davis Vantage Pro", english, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -31,7 +31,8 @@ public static partial class AprsExplain
     };
 
     /// <summary>Plain English only. Empty when the line cannot be explained.</summary>
-    public static string Describe(string? line)
+    /// <param name="heardAtUtc">When the packet was heard (live RF). Shown as UTC in the summary.</param>
+    public static string Describe(string? line, DateTimeOffset? heardAtUtc = null)
     {
         if (string.IsNullOrWhiteSpace(line))
             return "";
@@ -42,6 +43,8 @@ public static partial class AprsExplain
 
         var bits = new List<string>();
         bits.Add($"{source} sent an APRS packet");
+        if (heardAtUtc is DateTimeOffset heard)
+            bits.Add($"at {FormatUtcStamp(heard)}");
 
         string destHint = DescribeDestination(dest);
         if (!string.IsNullOrEmpty(destHint))
@@ -59,7 +62,8 @@ public static partial class AprsExplain
     }
 
     /// <summary>English summary plus the original TNC-2 line for reference.</summary>
-    public static string Format(string? line)
+    /// <param name="heardAtUtc">When the packet was heard (live RF). Shown as UTC in the summary.</param>
+    public static string Format(string? line, DateTimeOffset? heardAtUtc = null)
     {
         if (string.IsNullOrWhiteSpace(line))
             return "";
@@ -67,11 +71,15 @@ public static partial class AprsExplain
         // Already explained (e.g. Decode then AppendPacket).
         if (raw.Contains("\nRaw:", StringComparison.Ordinal) || raw.StartsWith("Raw:", StringComparison.Ordinal))
             return raw;
-        string english = Describe(raw);
+        string english = Describe(raw, heardAtUtc);
         if (string.IsNullOrWhiteSpace(english))
             return raw;
         return english + "\nRaw: " + raw;
     }
+
+    /// <summary>UTC stamp for packet summaries: <c>2026-12-12 21:46:14 UTC</c>.</summary>
+    public static string FormatUtcStamp(DateTimeOffset when) =>
+        when.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " UTC";
 
     /// <summary>Formats each decoded packet line; blank lines pass through.</summary>
     public static string FormatDecoded(string? decoded)
@@ -104,7 +112,8 @@ public static partial class AprsExplain
             return false;
         if (!TryParsePosition(payload, out PositionInfo pos))
             return false;
-        if (!pos.IsWeather && pos.Metrics is null)
+        // Complete WX reports use the '_' weather symbol. Do not treat digi CSE/SPD as weather.
+        if (!pos.IsWeather)
             return false;
 
         WeatherMetrics? m = pos.Metrics;
@@ -240,6 +249,9 @@ public static partial class AprsExplain
         if (gt <= 0)
             return false;
         source = header[..gt].Trim();
+        // TNC-2 '*' marks a used digipeater hop; some TNCs also stamp it on the source call.
+        if (source.EndsWith('*'))
+            source = source[..^1];
         string rest = header[(gt + 1)..].Trim();
         if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(rest))
             return false;
@@ -248,6 +260,8 @@ public static partial class AprsExplain
         if (hops.Length == 0)
             return false;
         dest = hops[0];
+        if (dest.EndsWith('*'))
+            dest = dest[..^1];
         for (int i = 1; i < hops.Length; i++)
         {
             string hop = hops[i];
@@ -331,6 +345,12 @@ public static partial class AprsExplain
             sb.Append(" at ");
             sb.Append(FormatLatLon(pos.LatDegrees, pos.LonDegrees));
             sb.Append('.');
+            if (FormatWireTimestamp(pos.Timestamp) is string wireTime)
+            {
+                sb.Append(' ');
+                sb.Append(wireTime);
+            }
+
             if (pos.Weather is not null)
             {
                 sb.Append(' ');
@@ -678,6 +698,28 @@ public static partial class AprsExplain
         return $"{source} reports a position";
     }
 
+    /// <summary>APRS <c>@DDHHMMz</c> / <c>/DDHHMMh</c> wire stamp → short English clause.</summary>
+    static string? FormatWireTimestamp(string? stamp)
+    {
+        if (string.IsNullOrEmpty(stamp) || stamp.Length < 7)
+            return null;
+        if (!int.TryParse(stamp.AsSpan(0, 2), NumberStyles.Integer, CultureInfo.InvariantCulture, out int day)
+            || !int.TryParse(stamp.AsSpan(2, 2), NumberStyles.Integer, CultureInfo.InvariantCulture, out int hour)
+            || !int.TryParse(stamp.AsSpan(4, 2), NumberStyles.Integer, CultureInfo.InvariantCulture, out int minute))
+            return null;
+        if (day is < 1 or > 31 || hour > 23 || minute > 59)
+            return null;
+
+        char kind = stamp[6];
+        return kind switch
+        {
+            'z' or 'Z' => $"Beacon time day {day} at {hour:D2}:{minute:D2} UTC.",
+            'h' or 'H' => $"Beacon time day {day} at {hour:D2}:{minute:D2} (APRS hours).",
+            '/' => $"Beacon time day {day} at {hour:D2}:{minute:D2} local.",
+            _ => $"Beacon time day {day} at {hour:D2}:{minute:D2}."
+        };
+    }
+
     static bool TryParsePosition(string payload, out PositionInfo info)
     {
         info = default!;
@@ -810,9 +852,12 @@ public static partial class AprsExplain
             return false;
 
         comment = comment[consumed..].TrimStart('.', '/', ' ');
+        comment = ExpandWxUnitComment(comment);
         var parts = new List<string>();
+        bool hasCore = false;
         if (metrics.WindMph is int speed)
         {
+            hasCore = true;
             if (speed == 0 && metrics.WindDegrees is 0 or null)
                 parts.Add("wind calm");
             else if (speed == 0 && metrics.WindDegrees is int courseCalm)
@@ -822,11 +867,22 @@ public static partial class AprsExplain
             else
                 parts.Add($"wind {speed} mph");
         }
+        else if (metrics.WindDegrees is int courseOnly)
+        {
+            hasCore = true;
+            parts.Add($"wind from {courseOnly}°");
+        }
 
         if (metrics.GustMph is int gust)
+        {
+            hasCore = true;
             parts.Add($"gust {gust} mph");
+        }
         if (metrics.TemperatureF is int ti)
+        {
+            hasCore = true;
             parts.Add($"temperature {ti} °F");
+        }
         if (metrics.RainLastHourIn is double rain1)
             parts.Add(rain1 > 0 ? $"rain last hour {rain1:0.##} in" : "no rain last hour");
         if (metrics.Rain24hIn is double rain24 && rain24 > 0)
@@ -834,9 +890,19 @@ public static partial class AprsExplain
         if (metrics.RainSinceMidnightIn is double rainMid && rainMid > 0)
             parts.Add($"rain today {rainMid:0.##} in");
         if (metrics.HumidityPercent is int h)
+        {
+            hasCore = true;
             parts.Add($"humidity {h}%");
+        }
         if (metrics.PressureMbar is double baro)
+        {
+            hasCore = true;
             parts.Add($"pressure {baro:0.0} mbar");
+        }
+
+        // Davis/etc often send a complete '_' frame with ... placeholders and only rain zeros.
+        if (!hasCore)
+            parts.Insert(0, "wind, temperature, humidity, and pressure not reported");
 
         if (parts.Count == 0)
             return false;
@@ -844,8 +910,26 @@ public static partial class AprsExplain
         return true;
     }
 
+    /// <summary>APRS WX unit / software leftovers such as <c>DsVP</c> (Davis Vantage Pro).</summary>
+    static string ExpandWxUnitComment(string comment)
+    {
+        string trimmed = comment.Trim();
+        if (trimmed.Length == 0)
+            return comment;
+        return trimmed.ToUpperInvariant() switch
+        {
+            "DSVP" or "DVS" or "DVN" => "Davis Vantage Pro",
+            "RSW" => "Radio Shack weather station",
+            "HKT" => "Heathkit weather station",
+            "PIC" => "PIC weather device",
+            "U-II" or "U2R" or "U2K" or "U2KR" or "U5" or "UPKM" => "Ultimeter weather station",
+            _ => comment
+        };
+    }
+
     /// <summary>
-    /// Parses <c>ddd/sss</c> (or APRS <c>.../...</c> unknowns) plus letter-prefixed WX fields
+    /// Parses wind as <c>ddd/sss</c> or Dire Wolf / EcoWitt <c>cdddsddd</c> (or <c>.../...</c> /
+    /// <c>c...s...</c> unknowns), plus letter-prefixed WX fields
     /// (<c>g</c>/<c>t</c>/<c>r</c>/<c>p</c>/<c>P</c>/<c>h</c>/<c>b</c>). Dotted placeholders are skipped.
     /// </summary>
     static bool TryParseWeatherMetrics(string comment, out WeatherMetrics metrics, out int consumed)
@@ -977,14 +1061,16 @@ public static partial class AprsExplain
     [GeneratedRegex(@"PHG(\d{4,5})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PhgCode();
 
-    // APRS allows "..." for unknown course/speed.
-    [GeneratedRegex(@"^(?<course>\d{3}|\.{3})/(?<speed>\d{3}|\.{3})", RegexOptions.CultureInvariant)]
+    // Wind: classic ddd/sss, or cdddsddd (Dire Wolf / many EcoWitt APRS clients). "..." = unknown.
+    [GeneratedRegex(
+        @"^(?:(?<course>\d{3}|\.{3})/(?<speed>\d{3}|\.{3})|c(?<course>\d{3}|\.{3})s(?<speed>\d{3}|\.{3}))",
+        RegexOptions.CultureInvariant)]
     private static partial Regex WeatherHead();
 
     [GeneratedRegex(@"(?<key>[gtprPhb])(?<digits>-?\d{2,5}|\.{2,5})", RegexOptions.CultureInvariant)]
     private static partial Regex WeatherField();
 
-    [GeneratedRegex(@"^(?:\d{3}|\.{3})/(?:\d{3}|\.{3})")]
+    [GeneratedRegex(@"^(?:(?:\d{3}|\.{3})/(?:\d{3}|\.{3})|c(?:\d{3}|\.{3})s(?:\d{3}|\.{3}))")]
     private static partial Regex CourseSpeed();
 
     [GeneratedRegex(
